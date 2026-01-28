@@ -118,8 +118,9 @@ class CutlassScaledMMLinearKernel(ScaledMMLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        print("apply_weights")
         w_q, w_s, i_s, i_zp, azp_adj = self._get_weight_params(layer)
-
+        print("will call scaled_int8_quant")
         # ops.scaled_int8_quant supports both dynamic and static quant:
         # * dynamic, i_s is None and x_s computed from x.
         # * static, i_s is scalar and x_s is i_s.
@@ -127,8 +128,9 @@ class CutlassScaledMMLinearKernel(ScaledMMLinearKernel):
         x_q, x_s, x_zp = ops.scaled_int8_quant(
             x.contiguous(), i_s, i_zp, symmetric=symmetric
         )
-
+        print("will call cutlass_scaled_mm")    
         if x_zp is not None:
+            print("will call cutlass_scaled_mm_azp")
             # Currently, static is always per-tensor and dynamic is per-token
             static = i_zp is not None
             azp = None if static else x_zp
@@ -142,6 +144,7 @@ class CutlassScaledMMLinearKernel(ScaledMMLinearKernel):
                 azp=azp,
                 bias=bias,
             )
+        print("will call cutlass_scaled_mm")
         return ops.cutlass_scaled_mm(
             x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=x.dtype, bias=bias
         )

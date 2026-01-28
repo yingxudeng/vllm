@@ -72,6 +72,132 @@ from .utils import (
 )
 
 
+import sys
+import os
+
+
+def print_first_5(tensor: torch.Tensor, name: str) -> None:
+    """Print tensor shape, dtype, device, first/last 4 elements, and statistics.
+    Optimized for speed by computing statistics on GPU and only transferring scalars.
+    """
+    output = []
+    output.append(f"{name}:")
+    output.append(f"  Shape: {tensor.shape}")
+    output.append(f"  Dtype: {tensor.dtype}")
+    output.append(f"  Device: {tensor.device}")
+
+    t = tensor.detach()
+    
+    # Fast path for CPU tensors
+    if t.device.type == "cpu":
+        float_tensor = t.to(dtype=torch.float32)
+        flattened = float_tensor.flatten()
+        size = flattened.numel()
+        
+        # Get first/last 4 elements
+        first_4 = " ".join(f"{x:.4f}" for x in flattened[:4].tolist())
+        last_4 = " ".join(f"{x:.4f}" for x in flattened[-4:].tolist())
+        
+        if size > 0:
+            # Compute stats on CPU
+            f64 = flattened.to(dtype=torch.float64)
+            min_val, max_val = f64.aminmax()
+            min_val, max_val = min_val.item(), max_val.item()
+            mean_val = f64.mean().item()
+            sum_val = f64.sum().item()
+            sumsq_val = (f64 * f64).sum().item()
+            l2_norm = float(sumsq_val**0.5)
+            abs_sum_val = f64.abs().sum().item()
+        
+    else:
+        # GPU path: compute all statistics on GPU, only transfer scalars to CPU
+        flattened = t.flatten()
+        size = flattened.numel()
+        
+        # Only transfer the first/last 4 elements to CPU (not the entire tensor!)
+        if size > 0:
+            # Extract indices for first/last 4 elements
+            indices_first = torch.arange(min(4, size), device=t.device)
+            indices_last = torch.arange(max(0, size - 4), size, device=t.device)
+            
+            # Get elements and convert to CPU asynchronously
+            first_elements = flattened[indices_first].to(device="cpu", dtype=torch.float32, non_blocking=True)
+            last_elements = flattened[indices_last].to(device="cpu", dtype=torch.float32, non_blocking=True)
+            
+            # Compute all statistics on GPU in float64 for precision
+            f64 = flattened.to(dtype=torch.float64)
+            
+            # Batch compute statistics on GPU (minimize kernel launches)
+            min_val, max_val = f64.aminmax()
+            mean_val = f64.mean()
+            sum_val = f64.sum()
+            sumsq_val = (f64 * f64).sum()
+            abs_sum_val = f64.abs().sum()
+            
+            # Transfer only scalar results to CPU (very fast)
+            min_val = min_val.item()
+            max_val = max_val.item()
+            mean_val = mean_val.item()
+            sum_val = sum_val.item()
+            sumsq_val = sumsq_val.item()
+            l2_norm = float(sumsq_val**0.5)
+            abs_sum_val = abs_sum_val.item()
+            
+            # Synchronize to ensure element transfer is complete
+            torch.cuda.synchronize()
+            
+            # Format first/last elements
+            first_4 = " ".join(f"{x:.4f}" for x in first_elements.tolist())
+            last_4 = " ".join(f"{x:.4f}" for x in last_elements.tolist())
+        else:
+            first_4 = ""
+            last_4 = ""
+    
+    output.append(f"  First 4 elements: {first_4}")
+    output.append(f"  Last 4 elements: {last_4}")
+
+    if size > 0:
+        output.append(f"  Max:        {max_val:.8f}")
+        output.append(f"  Min:        {min_val:.8f}")
+        output.append(f"  Mean:       {mean_val:.8f}")
+        output.append(f"  Sum:        {sum_val:.8f}")
+        output.append(f"  SumSquares: {sumsq_val:.8f}")
+        output.append(f"  L2 Norm:    {l2_norm:.8f}")
+        output.append(f"  Abs Sum:    {abs_sum_val:.8f}")
+    else:
+        output.append("  Tensor is empty")
+
+    output.append("")
+    print("\n".join(output), flush=True)
+    sys.stdout.flush()
+
+
+
+def save_debug_tensor(
+    tensor: torch.Tensor,
+    stage: str,
+    prefix: str = "vllm_qwen2",
+    save_dir: str = "/export/home/dengyingxu1/workspace/tmp/fp8_compare",
+) -> None:
+    """Save tensor for cross-framework comparison.
+
+    - Always save as CPU float32 to avoid dtype/storage incompatibilities.
+    - File name format: {prefix}_{stage}_{counter}.pt
+    """
+    try:
+        os.makedirs(save_dir, exist_ok=True)
+        if not hasattr(save_debug_tensor, "_counter"):
+            save_debug_tensor._counter = 0  # type: ignore[attr-defined]
+        counter = save_debug_tensor._counter  # type: ignore[attr-defined]
+        save_debug_tensor._counter += 1  # type: ignore[attr-defined]
+
+        path = os.path.join(save_dir, f"{prefix}_{stage}_{counter}.pt")
+        cpu_f32 = tensor.detach().to(device="cpu", dtype=torch.float32)
+        torch.save(cpu_f32, path)
+        print(f"[vllm debug] Saved tensor to {path}", flush=True)
+    except Exception as e:  # pragma: no cover - debug-only
+        print(f"[vllm debug] Failed to save tensor at stage {stage}: {e}", file=sys.stderr)
+
 class Qwen2MLP(nn.Module):
     def __init__(
         self,
@@ -103,9 +229,13 @@ class Qwen2MLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x):
+        print_first_5(x, "hidden_states before MLP")
         gate_up, _ = self.gate_up_proj(x)
+        print_first_5(gate_up, "gate_up after gate_up_proj")
         x = self.act_fn(gate_up)
+        print_first_5(x, "output after act_fn")
         x, _ = self.down_proj(x)
+        print_first_5(x, "output after down_proj")
         return x
 
 
@@ -203,9 +333,14 @@ class Qwen2Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        print_first_5(positions, "Qwen2Attention positions")
+        print_first_5(hidden_states, "Qwen2Attention hidden_states")
+        # save_debug_tensor(hidden_states, "attn_input")
         qkv, _ = self.qkv_proj(hidden_states)
+        print_first_5(qkv, "Qwen2Attention after qkv")
+        # save_debug_tensor(qkv, "attn_after_qkv")
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
+        print_first_5(q, "Qwen2Attention after split q")
         # Apply QK normalization if enabled (before RoPE)
         if self.qk_norm:
             # Reshape to apply per-head normalization
@@ -223,8 +358,15 @@ class Qwen2Attention(nn.Module):
             k = k.view(total_tokens, self.kv_size)
 
         q, k = self.rotary_emb(positions, q, k)
+        print_first_5(q, "Qwen2Attention after RoPE q")
+        print_first_5(k, "Qwen2Attention after RoPE k")
+        print_first_5(v, "Qwen2Attention v")
         attn_output = self.attn(q, k, v)
+        print_first_5(attn_output, "Qwen2Attention after attn")
+        # save_debug_tensor(attn_output, "attn_after_attn")
         output, _ = self.o_proj(attn_output)
+        print_first_5(output, "Qwen2Attention after o_proj")
+        # save_debug_tensor(output, "attn_after_o_proj")
         return output
 
 
@@ -288,19 +430,28 @@ class Qwen2DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Self Attention
+        print_first_5(positions, "Qwen2DecoderLayer positions")
+        print_first_5(hidden_states, "Qwen2DecoderLayer hidden_states")
+        # save_debug_tensor(hidden_states, "decoder_input")
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        # save_debug_tensor(hidden_states, "decoder_after_input_ln")
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
         )
-
+        print_first_5(hidden_states, "Qwen2DecoderLayer hidden_states after attn")
+        # save_debug_tensor(hidden_states, "decoder_after_attn")
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        print_first_5(hidden_states, "Qwen2DecoderLayer hidden_states after post_attention_layernorm")
+        # save_debug_tensor(hidden_states, "decoder_after_post_attn_ln")
         hidden_states = self.mlp(hidden_states)
+        print_first_5(hidden_states, "Qwen2DecoderLayer hidden_states after mlp")
+        # save_debug_tensor(hidden_states, "decoder_after_mlp")
         return hidden_states, residual
 
 
@@ -420,6 +571,9 @@ class Qwen2Model(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        print_first_5(input_ids, "Qwen2Model forward input_ids")
+        print_first_5(positions, "Qwen2Model forward positions")
+
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -445,6 +599,7 @@ class Qwen2Model(nn.Module):
             )
 
         hidden_states, _ = self.norm(hidden_states, residual)
+        print_first_5(hidden_states, "Qwen2Model forward result")
 
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states

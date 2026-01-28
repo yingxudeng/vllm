@@ -30,6 +30,105 @@ USE_ROWWISE_TORCH_SCALED_MM = (
     and current_platform.has_device_capability(94)
 )
 
+import sys
+import os
+
+
+def print_first_5(tensor: torch.Tensor, name: str) -> None:
+    """Print tensor shape, dtype, device, first/last 4 elements, and statistics.
+    Optimized for speed by computing statistics on GPU and only transferring scalars.
+    """
+    output = []
+    output.append(f"{name}:")
+    output.append(f"  Shape: {tensor.shape}")
+    output.append(f"  Dtype: {tensor.dtype}")
+    output.append(f"  Device: {tensor.device}")
+
+    t = tensor.detach()
+    
+    # Fast path for CPU tensors
+    if t.device.type == "cpu":
+        float_tensor = t.to(dtype=torch.float32)
+        flattened = float_tensor.flatten()
+        size = flattened.numel()
+        
+        # Get first/last 4 elements
+        first_4 = " ".join(f"{x:.4f}" for x in flattened[:4].tolist())
+        last_4 = " ".join(f"{x:.4f}" for x in flattened[-4:].tolist())
+        
+        if size > 0:
+            # Compute stats on CPU
+            f64 = flattened.to(dtype=torch.float64)
+            min_val, max_val = f64.aminmax()
+            min_val, max_val = min_val.item(), max_val.item()
+            mean_val = f64.mean().item()
+            sum_val = f64.sum().item()
+            sumsq_val = (f64 * f64).sum().item()
+            l2_norm = float(sumsq_val**0.5)
+            abs_sum_val = f64.abs().sum().item()
+        
+    else:
+        # GPU path: compute all statistics on GPU, only transfer scalars to CPU
+        flattened = t.flatten()
+        size = flattened.numel()
+        
+        # Only transfer the first/last 4 elements to CPU (not the entire tensor!)
+        if size > 0:
+            # Extract indices for first/last 4 elements
+            indices_first = torch.arange(min(4, size), device=t.device)
+            indices_last = torch.arange(max(0, size - 4), size, device=t.device)
+            
+            # Get elements and convert to CPU asynchronously
+            first_elements = flattened[indices_first].to(device="cpu", dtype=torch.float32, non_blocking=True)
+            last_elements = flattened[indices_last].to(device="cpu", dtype=torch.float32, non_blocking=True)
+            
+            # Compute all statistics on GPU in float64 for precision
+            f64 = flattened.to(dtype=torch.float64)
+            
+            # Batch compute statistics on GPU (minimize kernel launches)
+            min_val, max_val = f64.aminmax()
+            mean_val = f64.mean()
+            sum_val = f64.sum()
+            sumsq_val = (f64 * f64).sum()
+            abs_sum_val = f64.abs().sum()
+            
+            # Transfer only scalar results to CPU (very fast)
+            min_val = min_val.item()
+            max_val = max_val.item()
+            mean_val = mean_val.item()
+            sum_val = sum_val.item()
+            sumsq_val = sumsq_val.item()
+            l2_norm = float(sumsq_val**0.5)
+            abs_sum_val = abs_sum_val.item()
+            
+            # Synchronize to ensure element transfer is complete
+            torch.cuda.synchronize()
+            
+            # Format first/last elements
+            first_4 = " ".join(f"{x:.4f}" for x in first_elements.tolist())
+            last_4 = " ".join(f"{x:.4f}" for x in last_elements.tolist())
+        else:
+            first_4 = ""
+            last_4 = ""
+    
+    output.append(f"  First 4 elements: {first_4}")
+    output.append(f"  Last 4 elements: {last_4}")
+
+    if size > 0:
+        output.append(f"  Max:        {max_val:.8f}")
+        output.append(f"  Min:        {min_val:.8f}")
+        output.append(f"  Mean:       {mean_val:.8f}")
+        output.append(f"  Sum:        {sum_val:.8f}")
+        output.append(f"  SumSquares: {sumsq_val:.8f}")
+        output.append(f"  L2 Norm:    {l2_norm:.8f}")
+        output.append(f"  Abs Sum:    {abs_sum_val:.8f}")
+    else:
+        output.append("  Tensor is empty")
+
+    output.append("")
+    print("\n".join(output), flush=True)
+    sys.stdout.flush()
+
 
 def sparse_cutlass_supported() -> bool:
     if not current_platform.is_cuda():
@@ -109,8 +208,27 @@ def convert_to_channelwise(
 def requantize_with_max_scale(
     weight: torch.Tensor, weight_scale: torch.Tensor, logical_widths: list[int]
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # Print input weight before requantization (match xllm naming)
+    print_first_5(weight, "dyx-debug requantize_fp8_weight input weight")
+    
+    # Print partition scales in simple format (match xllm format)
+    # Extract partition scales from weight_scale tensor
+    if weight_scale.ndim == 0:
+        # Scalar tensor
+        partition_scales_list = [weight_scale.item()]
+    else:
+        # Multi-element tensor - extract scales for each partition
+        partition_scales_list = []
+        for idx in range(len(logical_widths)):
+            if idx < weight_scale.numel():
+                partition_scales_list.append(weight_scale[idx].item())
+    partition_scales_str = " ".join(f"{scale:.8g}" for scale in partition_scales_list)
+    print(f"dyx-debug requantize_fp8_weight partition_scales: {partition_scales_str}")
+    
     # Max scale to be used for requanitzation.
     max_w_scale = weight_scale.max()
+    print(f"dyx-debug requantize_fp8_weight max_scale type: {type(max_w_scale)}, dtype: {max_w_scale.dtype}, shape: {max_w_scale.shape}")
+    print(f"dyx-debug requantize_fp8_weight max_scale: {max_w_scale.item():.15g}")
 
     # QKV / MLP is fused in the on disk checkpoint if any of the
     # weight scales are still set to the default since we initialize
@@ -137,6 +255,8 @@ def requantize_with_max_scale(
             weight[start:end, :], _ = ops.scaled_fp8_quant(weight_dq, max_w_scale)
             start = end
 
+    # Print output weight after requantization (match xllm naming)
+    print_first_5(weight, "dyx-debug requantize_fp8_weight output weight")
     return max_w_scale, weight
 
 
@@ -159,6 +279,7 @@ def cutlass_w8a8_scaled_mm(
     **kwargs,
 ) -> torch.Tensor:
     # Fused GEMM_DQ
+    print("dyx-debug ops.cutlass_scaled_mm")
     output = ops.cutlass_scaled_mm(
         qinput, weight, out_dtype=out_dtype, scale_a=scale_a, scale_b=scale_b, bias=bias
     )
@@ -483,7 +604,13 @@ class Fp8LinearOp:
         w8a8_scaled_mm_func = dispatch_w8a8_scaled_mm(
             self.preferred_backend, per_tensor_weights, per_tensor_activations
         )
-
+        print("dyx-debug Fp8LinearOp apply after dispatch_w8a8_scaled_mm")
+        print_first_5(qinput, "dyx-debug Fp8LinearOp apply qinput")
+        print_first_5(weight, "dyx-debug Fp8LinearOp apply weight")
+        print_first_5(x_scale, "dyx-debug Fp8LinearOp apply x_scale")
+        print_first_5(weight_scale, "dyx-debug Fp8LinearOp apply weight_scale")
+        # print_first_5(bias, "dyx-debug Fp8LinearOp apply bias")
+        # print_first_5(output_shape, "dyx-debug Fp8LinearOp apply output_shape")
         return w8a8_scaled_mm_func(
             qinput=qinput,
             weight=weight,

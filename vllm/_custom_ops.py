@@ -24,6 +24,103 @@ else:
     except ImportError:
         from torch.library import impl_abstract as register_fake
 
+import sys
+
+
+def print_first_5(tensor: torch.Tensor, name: str) -> None:
+    """Print tensor shape, dtype, device, first/last 4 elements, and statistics.
+    Optimized for speed by computing statistics on GPU and only transferring scalars.
+    """
+    output = []
+    output.append(f"{name}:")
+    output.append(f"  Shape: {tensor.shape}")
+    output.append(f"  Dtype: {tensor.dtype}")
+    output.append(f"  Device: {tensor.device}")
+
+    t = tensor.detach()
+    
+    # Fast path for CPU tensors
+    if t.device.type == "cpu":
+        float_tensor = t.to(dtype=torch.float32)
+        flattened = float_tensor.flatten()
+        size = flattened.numel()
+        
+        # Get first/last 4 elements
+        first_4 = " ".join(f"{x:.4f}" for x in flattened[:4].tolist())
+        last_4 = " ".join(f"{x:.4f}" for x in flattened[-4:].tolist())
+        
+        if size > 0:
+            # Compute stats on CPU
+            f64 = flattened.to(dtype=torch.float64)
+            min_val, max_val = f64.aminmax()
+            min_val, max_val = min_val.item(), max_val.item()
+            mean_val = f64.mean().item()
+            sum_val = f64.sum().item()
+            sumsq_val = (f64 * f64).sum().item()
+            l2_norm = float(sumsq_val**0.5)
+            abs_sum_val = f64.abs().sum().item()
+        
+    else:
+        # GPU path: compute all statistics on GPU, only transfer scalars to CPU
+        flattened = t.flatten()
+        size = flattened.numel()
+        
+        # Only transfer the first/last 4 elements to CPU (not the entire tensor!)
+        if size > 0:
+            # Extract indices for first/last 4 elements
+            indices_first = torch.arange(min(4, size), device=t.device)
+            indices_last = torch.arange(max(0, size - 4), size, device=t.device)
+            
+            # Get elements and convert to CPU asynchronously
+            first_elements = flattened[indices_first].to(device="cpu", dtype=torch.float32, non_blocking=True)
+            last_elements = flattened[indices_last].to(device="cpu", dtype=torch.float32, non_blocking=True)
+            
+            # Compute all statistics on GPU in float64 for precision
+            f64 = flattened.to(dtype=torch.float64)
+            
+            # Batch compute statistics on GPU (minimize kernel launches)
+            min_val, max_val = f64.aminmax()
+            mean_val = f64.mean()
+            sum_val = f64.sum()
+            sumsq_val = (f64 * f64).sum()
+            abs_sum_val = f64.abs().sum()
+            
+            # Transfer only scalar results to CPU (very fast)
+            min_val = min_val.item()
+            max_val = max_val.item()
+            mean_val = mean_val.item()
+            sum_val = sum_val.item()
+            sumsq_val = sumsq_val.item()
+            l2_norm = float(sumsq_val**0.5)
+            abs_sum_val = abs_sum_val.item()
+            
+            # Synchronize to ensure element transfer is complete
+            torch.cuda.synchronize()
+            
+            # Format first/last elements
+            first_4 = " ".join(f"{x:.4f}" for x in first_elements.tolist())
+            last_4 = " ".join(f"{x:.4f}" for x in last_elements.tolist())
+        else:
+            first_4 = ""
+            last_4 = ""
+    
+    output.append(f"  First 4 elements: {first_4}")
+    output.append(f"  Last 4 elements: {last_4}")
+
+    if size > 0:
+        output.append(f"  Max:        {max_val:.8f}")
+        output.append(f"  Min:        {min_val:.8f}")
+        output.append(f"  Mean:       {mean_val:.8f}")
+        output.append(f"  Sum:        {sum_val:.8f}")
+        output.append(f"  SumSquares: {sumsq_val:.8f}")
+        output.append(f"  L2 Norm:    {l2_norm:.8f}")
+        output.append(f"  Abs Sum:    {abs_sum_val:.8f}")
+    else:
+        output.append("  Tensor is empty")
+
+    output.append("")
+    print("\n".join(output), flush=True)
+    sys.stdout.flush()
 
 # page attention ops
 def paged_attention_v1(
@@ -819,6 +916,9 @@ def cutlass_scaled_mm(
     out_dtype: torch.dtype,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    # import traceback
+    # traceback.print_stack()
+    print("dyx-debug cutlass_scaled_mm in _custom_ops.py")
     """
     `cutlass_scaled_mm` implements a fused version of
         `output = torch.mm((scale_a * a), (scale_b * b)).to(out_dtype)`
@@ -1697,6 +1797,7 @@ def scaled_fp8_quant(
     shape: tuple[int, int] | torch.Size = input.shape
     # For ROCm on MI300, the output fp8 dtype is torch.float_e3m3fnuz
     out_dtype: torch.dtype = current_platform.fp8_dtype()
+    print(f"dyx-debug out_dtype: {out_dtype}")
     if num_token_padding:
         shape = (max(num_token_padding, input.shape[0]), shape[1])
     if output is None:
@@ -1717,7 +1818,37 @@ def scaled_fp8_quant(
     else:
         assert scale.numel() == 1, f"{scale.shape}"
         torch.ops._C.static_scaled_fp8_quant(output, input, scale)
-
+        
+        # print(f"after static_scaled_fp8_quant output.type: {output.dtype}")
+        print_first_5(output, "dyx-debug after static_scaled_fp8_quant qinput")
+        
+        # #region agent log - Save tensors for comparison
+        # Init counter if not exists
+        if not hasattr(scaled_fp8_quant, '_save_count'):
+            scaled_fp8_quant._save_count = 0
+        
+        # Define directory
+        save_dir = "/export/home/dengyingxu1/workspace/tmp/fp8_compare"
+        
+        import os
+        os.makedirs(save_dir, exist_ok=True)
+        
+        # Get current count
+        count = scaled_fp8_quant._save_count
+        
+        # Only save tensors with shape [33, 2048] and sum close to 53641 (the problematic case)
+        if list(input.shape) == [33, 2048]:
+            output_sum = output.to(dtype=torch.float32).sum().item()
+            if abs(output_sum - 53641) < 100:  # Save the problematic tensor
+                torch.save(input.detach().cpu(), f"{save_dir}/vllm_input_{count}.pt")
+                torch.save(output.detach().cpu(), f"{save_dir}/vllm_output_{count}.pt")
+                torch.save(scale.detach().cpu(), f"{save_dir}/vllm_scale_{count}.pt")
+                print(f"[vllm] Saved tensors to {save_dir}/vllm_*_{count}.pt (sum={output_sum:.4f})")
+        
+        # Increment counter
+        scaled_fp8_quant._save_count += 1
+        # #endregion
+        
     return output, scale
 
 

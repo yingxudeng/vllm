@@ -59,6 +59,7 @@ def cutlass_scaled_mm(
     block_size: list[int],
     output_dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
+    print("dyx-debug cutlass_scaled_mm")
     return ops.cutlass_scaled_mm(
         A,
         B.T,
@@ -112,6 +113,7 @@ def _padded_cutlass(
     block_size: list[int],
     output_dtype: torch.dtype,
 ) -> torch.Tensor:
+    print("dyx-debug padded_cutlass")
     pad_multiple = 4
     dim = qx.shape[0]
     padded = (
@@ -121,6 +123,7 @@ def _padded_cutlass(
     has_pad = padded > dim
 
     if has_pad:
+        print("dyx-debug padded_cutlass has_pad")
         padded_shape = [padded, *qx.shape[1:]]
         padded_qx = torch.zeros(padded_shape, device=qx.device, dtype=qx.dtype)
         padded_qx[0 : qx.shape[0], ...].copy_(qx)
@@ -134,8 +137,10 @@ def _padded_cutlass(
         output = cutlass_scaled_mm(
             padded_qx, weight, padded_x_scale, weight_scale, block_size, output_dtype
         )
+        print("dyx-debug padded_cutlass after cutlass_scaled_mm")
         return output[0 : qx.shape[0], ...]
     else:
+        print("dyx-debug padded_cutlass else")
         return cutlass_scaled_mm(
             qx, weight, x_scale, weight_scale, block_size, output_dtype
         )
@@ -278,6 +283,7 @@ class W8A8BlockFp8LinearOp:
         input_scale: torch.Tensor | None = None,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        print("dyx-debug W8A8BlockFp8LinearOp apply")
         assert input_scale is None
         # View input as 2D matrix for fp8 methods
         input_2d = input.view(-1, input.shape[-1])
@@ -287,14 +293,17 @@ class W8A8BlockFp8LinearOp:
         if should_use_deepgemm_for_fp8_linear(
             output_dtype, weight, self.is_deep_gemm_supported
         ):
+            print("dyx-debug W8A8BlockFp8LinearOp apply should_use_deepgemm_for_fp8_linear")
             output = self._run_deepgemm(input_2d, weight, weight_scale)
         else:
+            print("dyx-debug W8A8BlockFp8LinearOp apply else")
             output = self.w8a8_blockscale_op(
                 input_2d, weight, weight_scale, input_scale
             )
 
         if bias is not None:
             output = output + bias
+        print("dyx-debug W8A8BlockFp8LinearOp apply after bias")
         return output.to(dtype=input.dtype).view(*output_shape)
 
     def _run_deepgemm(
@@ -329,10 +338,13 @@ class W8A8BlockFp8LinearOp:
         weight_scale: torch.Tensor,
         input_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        print("dyx-debug _run_cutlass")
         assert input_scale is None
         assert self.input_quant_op is not None
         q_input, input_scale = self.input_quant_op(input_2d)
+        print("dyx-debug _run_cutlass after input_quant_op")
         if self.is_hopper:
+            print("dyx-debug _run_cutlass is_hopper")
             return torch.ops.vllm.padded_cutlass(
                 q_input,
                 weight,
@@ -342,6 +354,7 @@ class W8A8BlockFp8LinearOp:
                 input_2d.dtype,
             )
         else:
+            print("dyx-debug _run_cutlass else")
             return cutlass_scaled_mm(
                 q_input,
                 weight,
@@ -428,7 +441,9 @@ class W8A8BlockFp8LinearOp:
         ],
         QuantFP8 | None,
     ]:
+        print("dyx-debug _dispatch_w8a8_blockscale_op")
         if use_cutlass:
+            print("dyx-debug _dispatch_w8a8_blockscale_op use_cutlass")
             return self._run_cutlass, (
                 QuantFP8(
                     False,
@@ -438,7 +453,9 @@ class W8A8BlockFp8LinearOp:
                 )
             )
         if use_aiter_and_is_supported:
+            print("dyx-debug _dispatch_w8a8_blockscale_op use_aiter_and_is_supported")
             return self._run_aiter, None
+        print("dyx-debug _dispatch_w8a8_blockscale_op use_triton")
         return self._run_triton, (
             QuantFP8(
                 False,
@@ -1360,14 +1377,22 @@ def process_fp8_weight_tensor_strategy(
     from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
         normalize_e4m3fn_to_e4m3fnuz,
         requantize_with_max_scale,
+        print_first_5,
     )
+
+    # Print input weight and scales (match xllm naming style)
+    print_first_5(weight, "dyx-debug process_fp8_weight_tensor_strategy input weight")
+    print_first_5(weight_scale, "dyx-debug process_fp8_weight_tensor_strategy input weight_scale")
+    if input_scale is not None:
+        print_first_5(input_scale, "dyx-debug process_fp8_weight_tensor_strategy input input_scale")
 
     if current_platform.is_fp8_fnuz():
         weight, weight_scale, input_scale = normalize_e4m3fn_to_e4m3fnuz(
             weight=weight, weight_scale=weight_scale, input_scale=input_scale
         )
+        print_first_5(weight, "dyx-debug process_fp8_weight_tensor_strategy weight after normalize")
 
-    # Requantize with max scale
+    # Requantize with max scale (this will print with requantize_fp8_weight naming)
     weight_scale, weight = requantize_with_max_scale(
         weight=weight,
         weight_scale=weight_scale,
@@ -1375,6 +1400,13 @@ def process_fp8_weight_tensor_strategy(
     )
 
     weight = _maybe_pad_fp8_weight(weight)
+    
+    # Print output weight and scales (match xllm naming style)
+    print_first_5(weight, "dyx-debug process_fp8_weight_tensor_strategy output weight")
+    print_first_5(weight_scale, "dyx-debug process_fp8_weight_tensor_strategy output weight_scale")
+    if input_scale is not None:
+        print_first_5(input_scale, "dyx-debug process_fp8_weight_tensor_strategy output input_scale")
+    
     return weight, weight_scale, input_scale
 
 

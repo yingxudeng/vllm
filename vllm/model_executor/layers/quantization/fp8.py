@@ -578,6 +578,22 @@ class Fp8LinearMethod(LinearMethodBase):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
+        from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+            print_first_5,
+        )
+
+        # Print initial weight before processing (match xllm load_state_dict naming)
+        # Note: vllm uses process_weights_after_loading, xllm uses load_state_dict
+        # We use a generic name that matches the pattern
+        print_first_5(
+            layer.weight, "dyx-debug Fp8LinearMethod load_state_dict weight after load"
+        )
+        if hasattr(layer, "weight_scale"):
+            print_first_5(
+                layer.weight_scale,
+                "dyx-debug Fp8LinearMethod load_state_dict weight_scale after load",
+            )
+
         size_k_first = True
         input_scale = None
         # TODO(rob): refactor block quant into separate class.
@@ -597,7 +613,19 @@ class Fp8LinearMethod(LinearMethodBase):
         else:
             if not self.quant_config.is_checkpoint_fp8_serialized:
                 qweight, weight_scale = ops.scaled_fp8_quant(layer.weight, scale=None)
+                print_first_5(
+                    qweight,
+                    "dyx-debug Fp8LinearMethod load_state_dict qweight after quantize",
+                )
+                print_first_5(
+                    weight_scale,
+                    "dyx-debug Fp8LinearMethod load_state_dict weight_scale after quantize",
+                )
                 weight = qweight.t()
+                print_first_5(
+                    weight,
+                    "dyx-debug Fp8LinearMethod load_state_dict weight after transpose",
+                )
 
             # If checkpoint is fp8 per-tensor, handle that there are N scales for N
             # shards in a fused module
@@ -619,11 +647,29 @@ class Fp8LinearMethod(LinearMethodBase):
                     if self.act_q_static:
                         assert input_scale is not None
                         input_scale = input_scale.max()
+                print_first_5(
+                    weight,
+                    "dyx-debug Fp8LinearMethod load_state_dict weight before transpose",
+                )
                 weight = weight.t()
+                print_first_5(
+                    weight,
+                    "dyx-debug Fp8LinearMethod load_state_dict weight after transpose",
+                )
 
             # Update layer with new values.
             replace_parameter(layer, "weight", weight.data)
             replace_parameter(layer, "weight_scale", weight_scale.data)
+            
+            # Print final weight after processing (match xllm naming)
+            print_first_5(
+                layer.weight,
+                "dyx-debug Fp8LinearMethod load_state_dict weight after requantize",
+            )
+            print_first_5(
+                layer.weight_scale,
+                "dyx-debug Fp8LinearMethod load_state_dict weight_scale after fill",
+            )
 
         if input_scale is not None:
             replace_parameter(layer, "input_scale", input_scale)
@@ -710,7 +756,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 input_scale=layer.input_scale,
                 bias=bias,
             )
-
+        print("dyx-debug Fp8LinearOp apply")
         return self.fp8_linear.apply(
             input=x,
             weight=layer.weight,

@@ -63,6 +63,106 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     "PetitNvFp4LinearMethod",
 ]
 
+import sys
+import os
+
+
+def print_first_5(tensor: torch.Tensor, name: str) -> None:
+    """Print tensor shape, dtype, device, first/last 4 elements, and statistics.
+    Optimized for speed by computing statistics on GPU and only transferring scalars.
+    """
+    output = []
+    output.append(f"{name}:")
+    output.append(f"  Shape: {tensor.shape}")
+    output.append(f"  Dtype: {tensor.dtype}")
+    output.append(f"  Device: {tensor.device}")
+
+    t = tensor.detach()
+    
+    # Fast path for CPU tensors
+    if t.device.type == "cpu":
+        float_tensor = t.to(dtype=torch.float32)
+        flattened = float_tensor.flatten()
+        size = flattened.numel()
+        
+        # Get first/last 4 elements
+        first_4 = " ".join(f"{x:.4f}" for x in flattened[:4].tolist())
+        last_4 = " ".join(f"{x:.4f}" for x in flattened[-4:].tolist())
+        
+        if size > 0:
+            # Compute stats on CPU
+            f64 = flattened.to(dtype=torch.float64)
+            min_val, max_val = f64.aminmax()
+            min_val, max_val = min_val.item(), max_val.item()
+            mean_val = f64.mean().item()
+            sum_val = f64.sum().item()
+            sumsq_val = (f64 * f64).sum().item()
+            l2_norm = float(sumsq_val**0.5)
+            abs_sum_val = f64.abs().sum().item()
+        
+    else:
+        # GPU path: compute all statistics on GPU, only transfer scalars to CPU
+        flattened = t.flatten()
+        size = flattened.numel()
+        
+        # Only transfer the first/last 4 elements to CPU (not the entire tensor!)
+        if size > 0:
+            # Extract indices for first/last 4 elements
+            indices_first = torch.arange(min(4, size), device=t.device)
+            indices_last = torch.arange(max(0, size - 4), size, device=t.device)
+            
+            # Get elements and convert to CPU asynchronously
+            first_elements = flattened[indices_first].to(device="cpu", dtype=torch.float32, non_blocking=True)
+            last_elements = flattened[indices_last].to(device="cpu", dtype=torch.float32, non_blocking=True)
+            
+            # Compute all statistics on GPU in float64 for precision
+            f64 = flattened.to(dtype=torch.float64)
+            
+            # Batch compute statistics on GPU (minimize kernel launches)
+            min_val, max_val = f64.aminmax()
+            mean_val = f64.mean()
+            sum_val = f64.sum()
+            sumsq_val = (f64 * f64).sum()
+            abs_sum_val = f64.abs().sum()
+            
+            # Transfer only scalar results to CPU (very fast)
+            min_val = min_val.item()
+            max_val = max_val.item()
+            mean_val = mean_val.item()
+            sum_val = sum_val.item()
+            sumsq_val = sumsq_val.item()
+            l2_norm = float(sumsq_val**0.5)
+            abs_sum_val = abs_sum_val.item()
+            
+            # Synchronize to ensure element transfer is complete
+            torch.cuda.synchronize()
+            
+            # Format first/last elements
+            first_4 = " ".join(f"{x:.4f}" for x in first_elements.tolist())
+            last_4 = " ".join(f"{x:.4f}" for x in last_elements.tolist())
+        else:
+            first_4 = ""
+            last_4 = ""
+    
+    output.append(f"  First 4 elements: {first_4}")
+    output.append(f"  Last 4 elements: {last_4}")
+
+    if size > 0:
+        output.append(f"  Max:        {max_val:.8f}")
+        output.append(f"  Min:        {min_val:.8f}")
+        output.append(f"  Mean:       {mean_val:.8f}")
+        output.append(f"  Sum:        {sum_val:.8f}")
+        output.append(f"  SumSquares: {sumsq_val:.8f}")
+        output.append(f"  L2 Norm:    {l2_norm:.8f}")
+        output.append(f"  Abs Sum:    {abs_sum_val:.8f}")
+    else:
+        output.append("  Tensor is empty")
+
+    output.append("")
+    print("\n".join(output), flush=True)
+    sys.stdout.flush()
+
+
 
 def adjust_bitblas_shard(param, shard_size, shard_offset):
     bitblas_tile_size = getattr(param, "bitblas_tile_size", None)
@@ -601,16 +701,22 @@ class ColumnParallelLinear(LinearBase):
 
         # Matrix multiply.
         assert self.quant_method is not None
+        print("dyx-debug ColumnParallelLinear forward")
         output_parallel = self.quant_method.apply(self, input_, bias)
-
+        print("dyx-debug ColumnParallelLinear after quant_method.apply")
         if self.gather_output and self.tp_size > 1:
             # All-gather across the partitions.
+            print("dyx-debug ColumnParallelLinear before tensor_model_parallel_all_gather")
             output = tensor_model_parallel_all_gather(output_parallel)
+            print("dyx-debug ColumnParallelLinear after tensor_model_parallel_all_gather")
         else:
             output = output_parallel
+        print("dyx-debug ColumnParallelLinear after tensor_model_parallel_all_gather")
         output_bias = self.bias if self.skip_bias_add else None
+        print("dyx-debug ColumnParallelLinear after output_bias")
         if not self.return_bias:
             return output
+        print("dyx-debug ColumnParallelLinear after return output, output_bias")
         return output, output_bias
 
     def extra_repr(self) -> str:
